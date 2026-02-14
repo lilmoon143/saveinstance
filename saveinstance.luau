@@ -3590,15 +3590,15 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
 			save_extra("Players", service.Players) -- no reason to saveprops as you can see the props on the original instance
 		end
 
-	if NilInstances and global_container.getnilinstances then
-    local getnil = global_container.getnilinstances   -- cache function pointer
-    local raw_nil_list = getnil() or {}               -- call ONCE only
+if NilInstances and global_container.getnilinstances then
+    local getnil = global_container.getnilinstances   -- cache the function
+    local raw_nil_list = getnil() or {}               -- call it ONLY ONCE
 
     local nil_instances = {}
     local nil_instances_size = 0
-    local seen = {}  -- deduplication (very cheap with table as weak keys)
+    local seen = {}  -- prevents duplicates efficiently
 
-    -- 1. Primary source: everything returned by getnilinstances()
+    -- 1. Primary source: everything directly from getnilinstances()
     for _, inst in raw_nil_list do
         if inst and inst ~= game and not seen[inst] then
             seen[inst] = true
@@ -3607,20 +3607,50 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
         end
     end
 
-    -- 2. Optional deep scan — only if user explicitly wants it (usually not needed)
+    -- 2. BSS-friendly extra scan (always on – these are usually small/fast)
+    local always_scan_parents = {
+        game:GetService("ReplicatedStorage"),                    -- BSS clones many modules from here
+        game.Players.LocalPlayer and game.Players.LocalPlayer:FindFirstChild("PlayerScripts"),  -- temporary modules often here
+        game:GetService("ServerStorage"),                        -- sometimes server stuff leaks
+        game:GetService("ServerScriptService"),
+    }
+
+    for _, parent in always_scan_parents do
+        if parent then
+            -- GetChildren only – faster and usually enough for BSS-style nil modules
+            local children = parent:GetChildren()
+            for _, child in children do
+                if not seen[child] then
+                    seen[child] = true
+                    nil_instances_size += 1
+                    nil_instances[nil_instances_size] = child
+                end
+            end
+
+            -- Optional: also scan descendants if you want (slower)
+            --[[
+            local descendants = parent:GetDescendants()
+            for _, child in descendants do
+                if not seen[child] then
+                    seen[child] = true
+                    nil_instances_size += 1
+                    nil_instances[nil_instances_size] = child
+                end
+            end
+            --]]
+        end
+    end
+
+    -- 3. Deep scan only if explicitly enabled (very slow in big games – use sparingly)
     if OPTIONS.DeepNilScan then
-        local interesting_parents = {
-            game:GetService("ServerStorage"),
-            game:GetService("ServerScriptService"),
+        local extra_deep_parents = {
             game:GetService("Chat"),
             game:GetService("TextChatService"),
-            -- You can add more parents here if you have a very specific reason
-            -- Avoid game.Workspace / ReplicatedStorage etc — they are already covered normally
+            -- add anything else you notice is missing in BSS saves
         }
 
-        for _, parent in interesting_parents do
+        for _, parent in extra_deep_parents do
             if parent then
-                -- GetDescendants can still be large — but much smaller than recursing everything
                 local descendants = parent:GetDescendants()
                 for _, child in descendants do
                     if not seen[child] then
@@ -3633,8 +3663,24 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
         end
     end
 
-    -- 3. Apply NilInstances fixes / service renaming (your original logic)
+    -- 4. Apply fixes / overrides (your original logic + optional ModuleScript wrapper)
     local NilInstancesFixes = OPTIONS.NilInstancesFixes or {}
+
+    -- Optional: Force ModuleScripts to be saved under a dummy Folder (uncomment if needed)
+    --[[
+    NilInstancesFixes.ModuleScript = function(instance, overrides)
+        local dummy = Instance.new("Folder")
+        dummy.Name = "[Hidden Module] " .. (instance.Name or "ModuleScript")
+        
+        overrides[dummy] = {
+            __SaveSpecific = true,
+            __Children = {instance},
+            Properties = { Name = dummy.Name }
+        }
+        
+        return dummy
+    end
+    --]]
 
     for i = 1, nil_instances_size do
         local instance = nil_instances[i]
@@ -3643,10 +3689,8 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
             local Fix = InheritsFix(NilInstancesFixes, className, instance)
 
             if Fix then
-                -- Replace with fixed wrapper (Animator → AnimationController etc.)
                 nil_instances[i] = Fix(instance, InstancesOverrides)
             elseif instance:IsA("Service") or className:match("Service$") then
-                -- Executor often blocks reparenting services → wrap as Folder
                 InstancesOverrides[instance] = {
                     __ClassName = "Folder",
                     Properties = { Name = "[Service] " .. instance.Name }
@@ -3655,11 +3699,11 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
         end
     end
 
-    -- 4. Save if we actually found anything
+    -- 5. Save the collected nil/hidden instances
     if nil_instances_size > 0 then
         SaveNotCreatable = true
         save_extra(
-            "Nil & Hidden Instances (incl. ServerStorage)",
+            "Nil & Hidden Instances (BSS & others)",
             nil_instances
         )
     end
