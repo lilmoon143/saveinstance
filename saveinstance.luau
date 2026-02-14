@@ -2208,6 +2208,7 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
 	local StatusText
 
 	local OPTIONS = {
+
 		mode = "optimized",
 		noscripts = false,
 		scriptcache = true,
@@ -2250,6 +2251,7 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
 		AvoidFileOverwrite = true,
 		Object = false,
 		IsModel = false,
+        DeepNilScan = false,
 
 		IgnoreDefaultProperties = true,
 		IgnoreNotArchivable = true,
@@ -3588,76 +3590,63 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
 			save_extra("Players", service.Players) -- no reason to saveprops as you can see the props on the original instance
 		end
 
-		if NilInstances and global_container.getnilinstances then
-    local nil_instances, nil_instances_size = {}, 1
+	if NilInstances and global_container.getnilinstances then
+    local getnil = global_container.getnilinstances   -- cache function pointer
+    local raw_nil_list = getnil() or {}               -- call ONCE only
 
-    -- Custom expanded collection - try to reach more hidden/reparented server-side stuff
-    local function recursive_collect(parent)
-        local success, children = pcall(function()
-            return parent:GetChildren()
-        end)
-        
-        if success and children then
-            for _, child in children do
-                -- Force-add even if normally filtered
-                nil_instances[nil_instances_size] = child
-                nil_instances_size += 1
-                
-                -- Continue recursion even on services / protected instances
-                recursive_collect(child)
-            end
-        end
-    end
+    local nil_instances = {}
+    local nil_instances_size = 0
+    local seen = {}  -- deduplication (very cheap with table as weak keys)
 
-    -- Start from game and try to crawl everything possible
-    local root_success, root_children = pcall(function()
-        return game:GetChildren()
-    end)
-
-    if root_success then
-        for _, top in root_children do
-            -- Add top-level services/objects
-            nil_instances[nil_instances_size] = top
+    -- 1. Primary source: everything returned by getnilinstances()
+    for _, inst in raw_nil_list do
+        if inst and inst ~= game and not seen[inst] then
+            seen[inst] = true
             nil_instances_size += 1
-            
-            -- Deep crawl (will catch ServerStorage, ServerScriptService contents, etc.)
-            recursive_collect(top)
+            nil_instances[nil_instances_size] = inst
         end
     end
 
-    -- Also add anything getnilinstances() still finds (fallback / extra safety)
-    local gni = global_container.getnilinstances()
-    if gni then
-        for _, inst in gni do
-            if inst ~= game then
-                local already_added = false
-                for i = 1, nil_instances_size - 1 do
-                    if nil_instances[i] == inst then
-                        already_added = true
-                        break
+    -- 2. Optional deep scan — only if user explicitly wants it (usually not needed)
+    if OPTIONS.DeepNilScan then
+        local interesting_parents = {
+            game:GetService("ServerStorage"),
+            game:GetService("ServerScriptService"),
+            game:GetService("Chat"),
+            game:GetService("TextChatService"),
+            -- You can add more parents here if you have a very specific reason
+            -- Avoid game.Workspace / ReplicatedStorage etc — they are already covered normally
+        }
+
+        for _, parent in interesting_parents do
+            if parent then
+                -- GetDescendants can still be large — but much smaller than recursing everything
+                local descendants = parent:GetDescendants()
+                for _, child in descendants do
+                    if not seen[child] then
+                        seen[child] = true
+                        nil_instances_size += 1
+                        nil_instances[nil_instances_size] = child
                     end
                 end
-                if not already_added then
-                    nil_instances[nil_instances_size] = inst
-                    nil_instances_size += 1
-                end
             end
         end
     end
 
-    -- Apply fixes / overrides if needed
+    -- 3. Apply NilInstances fixes / service renaming (your original logic)
     local NilInstancesFixes = OPTIONS.NilInstancesFixes or {}
 
-    for i = 1, nil_instances_size - 1 do
+    for i = 1, nil_instances_size do
         local instance = nil_instances[i]
         if instance then
             local className = instance.ClassName
             local Fix = InheritsFix(NilInstancesFixes, className, instance)
-            
+
             if Fix then
+                -- Replace with fixed wrapper (Animator → AnimationController etc.)
                 nil_instances[i] = Fix(instance, InstancesOverrides)
             elseif instance:IsA("Service") or className:match("Service$") then
-                -- Many executors block reparenting services — convert to Folder
+                -- Executor often blocks reparenting services → wrap as Folder
                 InstancesOverrides[instance] = {
                     __ClassName = "Folder",
                     Properties = { Name = "[Service] " .. instance.Name }
@@ -3666,9 +3655,13 @@ local function synsaveinstance(CustomOptions, CustomOptions2)
         end
     end
 
-    if nil_instances_size > 1 then
+    -- 4. Save if we actually found anything
+    if nil_instances_size > 0 then
         SaveNotCreatable = true
-        save_extra("Nil & Hidden Instances (incl. ServerStorage)", nil_instances)
+        save_extra(
+            "Nil & Hidden Instances (incl. ServerStorage)",
+            nil_instances
+        )
     end
 end
 
